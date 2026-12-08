@@ -45,7 +45,7 @@ client.on('message', async (topic, payloadBuffer) => {
     && topicParts[4] === 'heartbeat'
   ) {
     const [, topicClientId, topicDeviceId] = topicParts;
-    let heartbeat;
+    let heartbeat; console.log(`[MQTT] Heartbeat MQTT recibido de ${topicDeviceId}.`);
     try {
       heartbeat = JSON.parse(payloadBuffer.toString());
     } catch (err) {
