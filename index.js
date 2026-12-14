@@ -16,21 +16,39 @@ const GATEWAY_HEARTBEAT_PATTERN = 'telemetria/+/+/gateway/heartbeat';
 let rechazadasAcumuladas = 0;
 let aceptadasAcumuladas = 0;
 let proximoLogResumen = Date.now() + 30000;
+let schemaReady = false;
+let schemaPreparing = false;
+let schemaRetryTimer = null;
 
-client.on('connect', async () => {
-  console.log(`[MQTT] Conectado a ${mqttUrl}`);
+async function prepararEsquema() {
+  if (schemaReady || schemaPreparing) return;
+  schemaPreparing = true;
   try {
     await ensureGatewayRegistrySchema(pool);
     await pool.query(
       'ALTER TABLE telemetria_raw ADD COLUMN IF NOT EXISTS sample_count INTEGER NOT NULL DEFAULT 1'
     );
-    client.subscribe([TOPIC_PATTERN, GATEWAY_REGISTER_PATTERN, GATEWAY_HEARTBEAT_PATTERN], (err) => {
-      if (err) console.error('[MQTT] Error al suscribirse:', err.message);
-      else console.log(`[MQTT] Suscrito a "${TOPIC_PATTERN}", "${GATEWAY_REGISTER_PATTERN}" y "${GATEWAY_HEARTBEAT_PATTERN}"`);
-    });
+    schemaReady = true;
   } catch (err) {
-    console.error('[MQTT] No se pudo preparar el registro de gateways:', err.message);
+    console.error('[MQTT] No se pudo preparar el esquema de base de datos:', err.message);
+    if (!schemaRetryTimer) {
+      schemaRetryTimer = setTimeout(() => {
+        schemaRetryTimer = null;
+        prepararEsquema();
+      }, 5000);
+    }
+  } finally {
+    schemaPreparing = false;
   }
+}
+
+client.on('connect', () => {
+  console.log(`[MQTT] Conectado a ${mqttUrl}`);
+  client.subscribe([TOPIC_PATTERN, GATEWAY_REGISTER_PATTERN, GATEWAY_HEARTBEAT_PATTERN], (err) => {
+    if (err) console.error('[MQTT] Error al suscribirse:', err.message);
+    else console.log(`[MQTT] Suscrito a "${TOPIC_PATTERN}", "${GATEWAY_REGISTER_PATTERN}" y "${GATEWAY_HEARTBEAT_PATTERN}"`);
+  });
+  prepararEsquema();
 });
 
 client.on('reconnect', () => console.log('[MQTT] Reconectando...'));
