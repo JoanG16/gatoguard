@@ -3,11 +3,21 @@ const mqtt = require('mqtt');
 const { Pool } = require('pg');
 const { ensureGatewayRegistrySchema, registerGateway } = require('./gateway_registry');
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, statement_timeout: 10000, query_timeout: 10000 });
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  statement_timeout: 20000,
+  query_timeout: 20000,
+});
 pool.on('error', (err) => console.error('[ERROR] Pool de Postgres:', err.message));
 
 const mqttUrl = process.env.MQTT_URL || 'mqtt://broker.hivemq.com:1883';
-const client = mqtt.connect(mqttUrl);
+const mqttClientId = process.env.MQTT_CLIENT_ID || 'gatoguard-mqtt-consumer';
+const client = mqtt.connect(mqttUrl, {
+  clientId: mqttClientId,
+  clean: true,
+  reconnectPeriod: 2000,
+  keepalive: 30,
+});
 
 // Comodines: captura cualquier cliente_id y cualquier device_id, sin hardcodear nombres.
 const TOPIC_PATTERN = 'telemetria/+/+/beacon';
@@ -16,39 +26,21 @@ const GATEWAY_HEARTBEAT_PATTERN = 'telemetria/+/+/gateway/heartbeat';
 let rechazadasAcumuladas = 0;
 let aceptadasAcumuladas = 0;
 let proximoLogResumen = Date.now() + 30000;
-let schemaReady = false;
-let schemaPreparing = false;
-let schemaRetryTimer = null;
 
-async function prepararEsquema() {
-  if (schemaReady || schemaPreparing) return;
-  schemaPreparing = true;
+client.on('connect', async () => {
+  console.log(`[MQTT] Conectado a ${mqttUrl} como ${mqttClientId}`);
   try {
     await ensureGatewayRegistrySchema(pool);
     await pool.query(
       'ALTER TABLE telemetria_raw ADD COLUMN IF NOT EXISTS sample_count INTEGER NOT NULL DEFAULT 1'
     );
-    schemaReady = true;
+    client.subscribe([TOPIC_PATTERN, GATEWAY_REGISTER_PATTERN, GATEWAY_HEARTBEAT_PATTERN], (err) => {
+      if (err) console.error('[MQTT] Error al suscribirse:', err.message);
+      else console.log(`[MQTT] Suscrito a "${TOPIC_PATTERN}", "${GATEWAY_REGISTER_PATTERN}" y "${GATEWAY_HEARTBEAT_PATTERN}"`);
+    });
   } catch (err) {
-    console.error('[MQTT] No se pudo preparar el esquema de base de datos:', err.message);
-    if (!schemaRetryTimer) {
-      schemaRetryTimer = setTimeout(() => {
-        schemaRetryTimer = null;
-        prepararEsquema();
-      }, 5000);
-    }
-  } finally {
-    schemaPreparing = false;
+    console.error('[MQTT] No se pudo preparar el registro de gateways:', err.message);
   }
-}
-
-client.on('connect', () => {
-  console.log(`[MQTT] Conectado a ${mqttUrl}`);
-  client.subscribe([TOPIC_PATTERN, GATEWAY_REGISTER_PATTERN, GATEWAY_HEARTBEAT_PATTERN], (err) => {
-    if (err) console.error('[MQTT] Error al suscribirse:', err.message);
-    else console.log(`[MQTT] Suscrito a "${TOPIC_PATTERN}", "${GATEWAY_REGISTER_PATTERN}" y "${GATEWAY_HEARTBEAT_PATTERN}"`);
-  });
-  prepararEsquema();
 });
 
 client.on('reconnect', () => console.log('[MQTT] Reconectando...'));
@@ -63,7 +55,7 @@ client.on('message', async (topic, payloadBuffer) => {
     && topicParts[4] === 'heartbeat'
   ) {
     const [, topicClientId, topicDeviceId] = topicParts;
-    let heartbeat; console.log(`[MQTT] Heartbeat MQTT recibido de ${topicDeviceId}.`);
+    let heartbeat;
     try {
       heartbeat = JSON.parse(payloadBuffer.toString());
     } catch (err) {
@@ -98,6 +90,8 @@ client.on('message', async (topic, payloadBuffer) => {
       );
       if (!rowCount) {
         console.warn(`[WARN] Heartbeat ignorado para ${topicDeviceId}: gateway no registrado o token inválido.`);
+      } else {
+        console.log(`[MQTT] Heartbeat aceptado de ${topicDeviceId}.`);
       }
     } catch (err) {
       console.error(`[ERROR] No se pudo registrar heartbeat de ${topicDeviceId}:`, err.message);
@@ -205,6 +199,8 @@ client.on('message', async (topic, payloadBuffer) => {
     const mac = String(lectura?.mac || '').trim().replace(/-/g, ':').toUpperCase();
     const rssi = lectura?.rssi;
     const sampleCount = schema_version === 2 ? lectura?.sample_count : 1;
+    const ageMsRaw = lectura?.age_ms;
+    const ageMs = Number.isInteger(ageMsRaw) ? ageMsRaw : 0;
     if (
       !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)
       || !Number.isInteger(rssi)
@@ -213,19 +209,22 @@ client.on('message', async (topic, payloadBuffer) => {
       || !Number.isInteger(sampleCount)
       || sampleCount < 1
       || sampleCount > 65535
+      || ageMs < 0
+      || ageMs > 20 * 60 * 1000
     ) {
       console.warn(`[WARN] Lectura inválida dentro del lote; se descarta el mensaje: "${topic}".`);
       return;
     }
-    lecturasNormalizadas.push({ mac, rssi, sample_count: sampleCount });
+    lecturasNormalizadas.push({ mac, rssi, sample_count: sampleCount, age_ms: ageMs });
   }
 
   try {
     const { rowCount } = await pool.query(
-      `INSERT INTO telemetria_raw (cliente_id, device_id, mac, rssi, sample_count)
-       SELECT g.cliente_id, g.device_id, incoming.mac, incoming.rssi, incoming.sample_count
+      `INSERT INTO telemetria_raw (time, cliente_id, device_id, mac, rssi, sample_count)
+       SELECT now() - (incoming.age_ms * interval '1 millisecond'),
+              g.cliente_id, g.device_id, incoming.mac, incoming.rssi, incoming.sample_count
        FROM jsonb_to_recordset($3::jsonb)
-         AS incoming(mac TEXT, rssi INTEGER, sample_count INTEGER)
+         AS incoming(mac TEXT, rssi INTEGER, sample_count INTEGER, age_ms INTEGER)
        JOIN gateways g ON g.cliente_id = $1 AND g.device_id = $2
        JOIN gateway_registry gr
          ON gr.device_id = g.device_id

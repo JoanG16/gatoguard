@@ -73,7 +73,7 @@ const size_t MAX_LECTURAS_POR_MENSAJE = 48;
 const size_t MAX_LECTURAS_EN_COLA = 256;
 const size_t MAX_BEACONS_POR_VENTANA = 128;
 const size_t MAX_BEACONS_PERMITIDOS = 256;
-const unsigned long MAX_ANTIGUEDAD_EN_COLA_MS = 2500;
+const unsigned long MAX_ANTIGUEDAD_EN_COLA_MS = 15UL * 60UL * 1000UL;
 uint32_t beaconsIgnoradosVentana = 0;
 uint32_t resumenesDescartadosCola = 0;
 std::vector<String> beaconsPermitidos;
@@ -527,7 +527,7 @@ void callbackMQTT(char *topic, byte *payload, unsigned int length) {
 void conectarMQTT() {
   if (mqttClient.connected()) return;
   Serial.print("[MQTT] Conectando a HiveMQ...");
-  String clientIdStr = "M5Gateway-" + String(random(0xffff), HEX);
+  String clientIdStr = "GatoGW-" + deviceID;
 
   if (mqttClient.connect(clientIdStr.c_str())) {
     Serial.println(" ¡Conectado!");
@@ -840,6 +840,91 @@ void setup() {
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
   mqttClient.setCallback(callbackMQTT);
   mqttClient.setBufferSize(8192);
+  mqttClient.setKeepAlive(30);
+}
+
+void encolarResumenesBle() {
+  if (!registroConfirmado || gatewayEliminado || !listaBeaconsRecibida) return;
+
+  iniciarBLE();
+  pBLEScan->start(1, false);
+
+  for (const VentanaBeacon &ventana : lecturasVentana) {
+    if (ventana.muestrasGuardadas == 0) continue;
+    if (colaLecturas.size() >= MAX_LECTURAS_EN_COLA) {
+      colaLecturas.erase(colaLecturas.begin());
+      resumenesDescartadosCola++;
+    }
+    LecturaBeacon lectura = {
+      ventana.mac,
+      obtenerRSSIMediano(ventana),
+      ventana.detecciones,
+      millis()
+    };
+    colaLecturas.push_back(lectura);
+  }
+  lecturasVentana.clear();
+  pBLEScan->clearResults();
+
+  if (beaconsIgnoradosVentana > 0) {
+    Serial.print("[BLE] Beacons iBeacon omitidos por superar el limite por ventana: ");
+    Serial.println(beaconsIgnoradosVentana);
+    beaconsIgnoradosVentana = 0;
+  }
+  if (resumenesDescartadosCola > 0) {
+    Serial.print("[MQTT] Resumenes omitidos por cola llena: ");
+    Serial.println(resumenesDescartadosCola);
+    resumenesDescartadosCola = 0;
+  }
+
+  uint32_t lecturasCaducadas = 0;
+  while (!colaLecturas.empty() &&
+         (uint32_t)(millis() - colaLecturas.front().capturedAtMs) > MAX_ANTIGUEDAD_EN_COLA_MS) {
+    colaLecturas.erase(colaLecturas.begin());
+    lecturasCaducadas++;
+  }
+  if (lecturasCaducadas > 0) {
+    Serial.print("[MQTT] Resumenes descartados por antiguedad: ");
+    Serial.println(lecturasCaducadas);
+  }
+}
+
+void publicarColaLecturas() {
+  if (!mqttClient.connected() || colaLecturas.empty()) return;
+
+  const String topic = "telemetria/" + clienteID + "/" + deviceID + "/beacon";
+  while (!colaLecturas.empty() && mqttClient.connected()) {
+    const size_t cantidad = min(MAX_LECTURAS_POR_MENSAJE, colaLecturas.size());
+    String payload = "{\"cliente_id\":\"" + escaparJson(clienteID) +
+                     "\",\"device_id\":\"" + escaparJson(deviceID) +
+                     "\",\"schema_version\":2,\"window_ms\":" + String(VENTANA_ESCANEO_MS) +
+                     ",\"beacons\":[";
+    for (size_t i = 0; i < cantidad; i++) {
+      if (i > 0) payload += ",";
+      const LecturaBeacon &item = colaLecturas[i];
+      const uint32_t ageMs = (uint32_t)(millis() - item.capturedAtMs);
+      payload += "{\"mac\":\"" + item.mac +
+                 "\",\"rssi\":" + String(item.rssi) +
+                 ",\"sample_count\":" + String(item.sampleCount) +
+                 ",\"age_ms\":" + String(ageMs) + "}";
+    }
+    payload += "]}";
+
+    if (!mqttClient.publish(topic.c_str(), payload.c_str())) {
+      Serial.println("[MQTT] Lectura conservada en la cola para el siguiente reintento.");
+      break;
+    }
+    for (size_t i = 0; i < cantidad; i++) {
+      const LecturaBeacon &item = colaLecturas[i];
+      Serial.printf(
+        "[MQTT] Enviado MAC=%s RSSI=%d dBm muestras=%u\n",
+        item.mac.c_str(),
+        item.rssi,
+        item.sampleCount
+      );
+    }
+    colaLecturas.erase(colaLecturas.begin(), colaLecturas.begin() + cantidad);
+  }
 }
 
 // -------------------------------------------------------------
@@ -859,6 +944,7 @@ void loop() {
       Serial.println("[WiFi] El intento sigue activo tras 30 s; se cancela antes de reintentar.");
       WiFi.disconnect(false, false);
       ultimoIntentoWiFi = millis();
+      encolarResumenesBle();
       delay(100);
       return;
     }
@@ -873,6 +959,7 @@ void loop() {
         WiFi.begin(savedSsid.c_str(), savedPass.c_str());
       }
     }
+    encolarResumenesBle();
     delay(100);
     return;
   }
@@ -917,78 +1004,7 @@ void loop() {
     return;
   }
 
-  iniciarBLE();
-  pBLEScan->start(1, false);
-
-  for (const VentanaBeacon &ventana : lecturasVentana) {
-    if (ventana.muestrasGuardadas == 0) continue;
-    if (colaLecturas.size() >= MAX_LECTURAS_EN_COLA) {
-      resumenesDescartadosCola++;
-      continue;
-    }
-    LecturaBeacon lectura = {
-      ventana.mac,
-      obtenerRSSIMediano(ventana),
-      ventana.detecciones,
-      millis()
-    };
-    colaLecturas.push_back(lectura);
-  }
-  lecturasVentana.clear();
-  if (beaconsIgnoradosVentana > 0) {
-    Serial.print("[BLE] Beacons iBeacon omitidos por superar el limite por ventana: ");
-    Serial.println(beaconsIgnoradosVentana);
-    beaconsIgnoradosVentana = 0;
-  }
-  if (resumenesDescartadosCola > 0) {
-    Serial.print("[MQTT] Resumenes omitidos por cola llena: ");
-    Serial.println(resumenesDescartadosCola);
-    resumenesDescartadosCola = 0;
-  }
-
-  const String topic = "telemetria/" + clienteID + "/" + deviceID + "/beacon";
-  uint32_t lecturasCaducadas = 0;
-  while (!colaLecturas.empty() &&
-         (uint32_t)(millis() - colaLecturas.front().capturedAtMs) > MAX_ANTIGUEDAD_EN_COLA_MS) {
-    colaLecturas.erase(colaLecturas.begin());
-    lecturasCaducadas++;
-  }
-  if (lecturasCaducadas > 0) {
-    Serial.print("[MQTT] Resumenes descartados por antiguedad: ");
-    Serial.println(lecturasCaducadas);
-  }
-
-  while (!colaLecturas.empty() && mqttClient.connected()) {
-    const size_t cantidad = min(MAX_LECTURAS_POR_MENSAJE, colaLecturas.size());
-    String payload = "{\"cliente_id\":\"" + escaparJson(clienteID) +
-                     "\",\"device_id\":\"" + escaparJson(deviceID) +
-                     "\",\"schema_version\":2,\"window_ms\":" + String(VENTANA_ESCANEO_MS) +
-                     ",\"beacons\":[";
-    for (size_t i = 0; i < cantidad; i++) {
-      if (i > 0) payload += ",";
-      const LecturaBeacon &item = colaLecturas[i];
-      payload += "{\"mac\":\"" + item.mac +
-                 "\",\"rssi\":" + String(item.rssi) +
-                 ",\"sample_count\":" + String(item.sampleCount) + "}";
-    }
-    payload += "]}";
-
-    if (!mqttClient.publish(topic.c_str(), payload.c_str())) {
-      Serial.println("[MQTT] Lectura conservada en la cola para el siguiente reintento.");
-      break;
-    }
-    for (size_t i = 0; i < cantidad; i++) {
-      const LecturaBeacon &item = colaLecturas[i];
-      Serial.printf(
-        "[MQTT] Enviado MAC=%s RSSI=%d dBm muestras=%u\n",
-        item.mac.c_str(),
-        item.rssi,
-        item.sampleCount
-      );
-    }
-    colaLecturas.erase(colaLecturas.begin(), colaLecturas.begin() + cantidad);
-  }
-
-  pBLEScan->clearResults();
+  encolarResumenesBle();
+  publicarColaLecturas();
   delay(100);
 }
